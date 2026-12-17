@@ -1,0 +1,78 @@
+Project WaveCast {
+  database_type: 'PostgreSQL'
+  Note: '3NF schema with deliberate denormalisation on creators.follower_count; play_events partitioned monthly by started_at.'
+}
+
+Table countries {
+  code char(2) [pk, note: 'UPPERCASE ISO code']
+  name text [not null, unique]
+}
+
+Table listeners {
+  id bigint [pk, increment]
+  display_name text [not null]
+  email text [not null, unique]
+  country_code char(2) [not null, ref: > countries.code]
+  created_at timestamptz [not null]
+}
+
+Table creators {
+  id bigint [pk, increment]
+  name text [not null, unique]
+  country_code char(2) [not null, ref: > countries.code]
+  follower_count integer [not null, default: 0, note: 'Deliberate denormalisation of follows count']
+  created_at timestamptz [not null]
+}
+
+Table content {
+  id bigint [pk, increment]
+  creator_id bigint [not null, ref: > creators.id]
+  kind text [not null, note: 'episode | song']
+  title text [not null]
+  duration_sec integer [not null, note: '> 0']
+  published_at timestamptz [not null]
+}
+
+Table follows {
+  listener_id bigint [pk, ref: > listeners.id]
+  creator_id bigint [pk, ref: > creators.id]
+  followed_at timestamptz [not null]
+}
+
+Table playlists {
+  id bigint [pk, increment]
+  listener_id bigint [not null, ref: > listeners.id]
+  name text [not null]
+  created_at timestamptz [not null]
+
+  indexes {
+    (listener_id, name) [unique]
+  }
+}
+
+Table playlist_items {
+  playlist_id bigint [pk, ref: > playlists.id]
+  content_id bigint [pk, ref: > content.id]
+  position integer [not null, note: '> 0']
+
+  indexes {
+    (playlist_id, position) [unique]
+  }
+}
+
+Table sessions {
+  id bigint [pk, increment]
+  listener_id bigint [not null, ref: > listeners.id]
+  device_type text [not null, note: 'phone | desktop | tablet | smart_speaker | car']
+  started_at timestamptz [not null]
+  ended_at timestamptz [not null, note: '> started_at']
+}
+
+Table play_events {
+  id bigint [pk, increment]
+  listener_id bigint [not null, ref: > listeners.id]
+  content_id bigint [not null, ref: > content.id]
+  session_id bigint [not null, ref: > sessions.id]
+  started_at timestamptz [pk, not null, note: 'Partition key (RANGE by month: 2026-09 to 2027-01)']
+  seconds_played integer [not null, note: '>= 0']
+}
