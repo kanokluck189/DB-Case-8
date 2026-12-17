@@ -1,0 +1,133 @@
+================================================================================
+WAVECAST (CASE 8) — D6: AI LOG
+Deliverable Requirement: Every prompt that shaped the design or a query, what
+was wrong in the answer, and how you checked it. (At least 5 entries.)
+================================================================================
+
+--------------------------------------------------------------------------------
+ENTRY 1: 3NF Schema Validation, Denormalisation Note, and DBML Generation
+--------------------------------------------------------------------------------
+1. Prompt / Context:
+   Asked for explanation of why the WaveCast schema (`final` schema with
+   `countries`, `listeners`, `creators`, `content`, `follows`, `playlists`,
+   `playlist_items`, `sessions`, and monthly range-partitioned `play_events`)
+   is in 3NF with `creators.follower_count` as a deliberate denormalisation,
+   along with DBML for diagramming.
+
+2. What Was Wrong or Needed Correction in the Answer:
+   - The visual ER diagram screenshot (`Untitled-3.png`) had crossing/overlapping
+     relationship lines around `listeners`, `creators`, `playlist_items`, and
+     `play_events` that can make foreign-key paths hard to trace at a glance.
+   - A Thai word ("พาส") accidentally appeared in a section heading in the
+     response instead of clean English/Thai terminology.
+
+3. How We Checked It:
+   - Inspected every table definition in `schema.sql` to verify that non-key
+     attributes depend solely on each table's primary key (and that `play_events`
+     includes `started_at` in its composite PK `(id, started_at)` as required
+     for monthly range partitioning).
+   - Verified `creators.follower_count` against `follows` using drift checks
+     and confirmed `schema.sql` runs cleanly on an empty PostgreSQL 14+ database.
+
+--------------------------------------------------------------------------------
+ENTRY 2: Deterministic Skewed Seed Data (`seed.sql`) and Random Evaluation
+--------------------------------------------------------------------------------
+1. Prompt / Context:
+   Shaped the deterministic seed script (`setseed(0.42)`) across ~20k
+   listeners, 300 creators, 3k content items, ~150k follows, 5k playlists,
+   100k sessions, and ~800k `play_events` over the last 42 days using
+   power-law distributions (`random()^x`) to model hit content and a long tail.
+
+2. What Was Wrong or Needed Correction in the Answer:
+   - A `random()` call inside a subquery that does not reference the outer row
+     can be evaluated once per query instead of per row, which would cause
+     every session to pick the same set of items rather than independent plays.
+   - `play_events.seconds_played` must not exceed `content.duration_sec`, and
+     `play_events.started_at` must stay within the parent session window
+     `[sessions.started_at, sessions.ended_at]`.
+
+3. How We Checked It:
+   - Materialized session-level play counts (`sn`) and used `CROSS JOIN
+     LATERAL generate_series(1, sn.n)` with per-row random draws (`r_time`,
+     `r_part`, `r_full`), then ran `ANALYZE`.
+   - Verified with cross-check queries (`VC1`, `VC2`, `VC3`) checking
+     partition row counts/date ranges, `invalid_duration_events = 0`, and
+     session boundary alignment.
+
+--------------------------------------------------------------------------------
+ENTRY 3: 8 Core Queries (`queries.sql`) and Cross-Check Verification (`VC1-VC6`)
+--------------------------------------------------------------------------------
+1. Prompt / Context:
+   Developed queries Q1–Q8 covering recent plays per listener, top 20 episodes
+   per country in the last 7 days, monthly listening minutes per creator,
+   low-completion listeners (<30% finished among >=5 started episodes where
+   finished = max `seconds_played` >= 95% of `duration_sec`), playlists
+   containing a song, co-followed creators ("also follow"), average session
+   length by device, and daily new followers.
+
+2. What Was Wrong or Needed Correction in the Answer:
+   - Relative time filters like `now() - interval '7 days'` depend on current
+     clock time relative to the seeded 42-day window, so empty or smaller
+     7-day slices can occur if `seed.sql` is not fresh.
+   - Multi-step aggregations (Q4 completion rate and Q6 shared followers) need
+     explicit boundary and upper-bound checks so edge cases (zero division,
+     impossible completion percentages, or `shared_followers > total_followers_x`)
+     are caught.
+
+3. How We Checked It:
+   - Executed the queries against the seeded database and ran verification
+     queries `VC1` through `VC6` to confirm row distributions, zero duration
+     violations, zero follower counter drift (`VC4`), and valid upper/lower
+     bounds on Q4 and Q6.
+
+--------------------------------------------------------------------------------
+ENTRY 4: Index Strategy (`indexes.sql`) and Write Amplification Trade-Off
+--------------------------------------------------------------------------------
+1. Prompt / Context:
+   Selected targeted secondary indexes (`play_events_listener_time_idx`,
+   `play_events_time_cov_idx` with `INCLUDE`, `follows_creator_listener_idx`,
+   `playlist_items_content_idx`, `follows_time_idx`, `content_creator_idx`,
+   `sessions_listener_idx`) and ran `ANALYZE` on tables in `final`.
+
+2. What Was Wrong or Needed Correction in the Answer:
+   - Running `ANALYZE` across all schemas or system catalogs without filtering
+     can trigger permission errors depending on the role/connection.
+   - Adding too many indexes on `play_events` (high write rate, ~60 inserts/sec
+     or ~5M/day) would slow down ingestion for queries that already perform
+     broad scans or aggregations.
+
+3. How We Checked It:
+   - Scoped `ANALYZE` explicitly to the tables in the `final` schema and compared
+     query execution plans (`EXPLAIN (ANALYZE, BUFFERS)`) before and after
+     creating the indexes.
+
+--------------------------------------------------------------------------------
+ENTRY 5: Critical Follow Write (`follow.sql`), Concurrency Locking, and Drift Cleanup
+--------------------------------------------------------------------------------
+1. Prompt / Context:
+   Tested atomic follow insertion (`INSERT INTO follows ... ON CONFLICT DO
+   NOTHING`) with `SELECT ... FOR UPDATE` on `creators` and updating
+   `creators.follower_count`, alongside two-session concurrency testing in
+   DBeaver and post-test cleanup.
+
+2. What Was Wrong or Needed Correction in the Answer:
+   - Running a script containing `COMMIT;` followed by `ROLLBACK;` in DBeaver
+     causes `there is no transaction in progress`, and running `BEGIN;` when a
+     transaction is already open causes `there is already a transaction in
+     progress`.
+   - If a listener already follows the target creator, `ON CONFLICT DO NOTHING`
+     returns 0 inserted rows (`No data` from the `RETURNING` update), which can
+     look surprising if you expect a row back.
+   - Active database triggers (such as `trg_follow_insert`) or RLS/role rules
+     (`42501: permission denied` for direct `creators` updates by `app_user`)
+     can double-count or block writes if not accounted for, and Supabase
+     session pooler has a client connection limit (`pool_size: 15`,
+     `EMAXCONNSESSION`).
+
+3. How We Checked It:
+   - Tested two concurrent sessions in DBeaver (`Ctrl+Enter` per statement
+     block) with a listener who had not yet followed `creator_id = 1`,
+     observed row-lock waiting until `COMMIT;`, cleaned up test rows and
+     reconciled `creators.follower_count`, verified `VC4` returned 0 drift rows,
+     and closed idle tabs/connections when hitting pooler connection limits.
+================================================================================
